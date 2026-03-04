@@ -35,13 +35,21 @@ class VocabParallelEmbedding(nn.Module):
         if self.tp_size > 1:
             mask = (x >= self.vocab_start_idx) & (x < self.vocab_end_idx)  # 只保留本卡负责的 token
             x = mask * (x - self.vocab_start_idx)  # 将本卡负责的 token 索引映射到本地 embedding 表
-        y = F.embedding(x, self.weight)  # 查表得到 embedding
+        y = F.embedding(x, self.weight)  # 查表得到 embedding self.weight 只保存当前 rank 的 vocab 分片 embedding
         if self.tp_size > 1:
             y = mask.unsqueeze(1) * y  # 非本卡负责的 token embedding 置零
             dist.all_reduce(y)  # 多卡间 embedding 求和，聚合所有卡的结果
         return y  # 返回最终 embedding
 
 class ParallelLMHead(VocabParallelEmbedding):
+    """
+    ParallelLMHead 用在 Transformer 的最后一层
+    功能是hidden state → vocab logits
+
+    可以与词表嵌入共享权重（tied embeddings，权重绑定）
+    F.linear 会自动对权重做转置以完成线性计算
+    最终 logits 可使用 dist.gather 或 dist.all_gather 汇总
+    """
     def __init__(
         self,
         num_embeddings: int,
@@ -57,13 +65,16 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def forward(self, x: torch.Tensor):
         context = get_context()  # 获取当前推理上下文
+        # LM Head 实际只需要每个序列最后一个 token 的 hidden state 用来预测下一个 token
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1  # 取每个序列最后一个 token 的索引
             x = x[last_indices].contiguous()  # 只取最后一个 token 的输出
-        logits = F.linear(x, self.weight, self.bias)  # 线性变换得到 logits
+        logits = F.linear(x, self.weight, self.bias)  # 线性变换得到 logits 这里转置了 所以用同一个参数矩阵
         if self.tp_size > 1:
             # 多卡时，将各卡 logits 收集到 rank 0 并拼接
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
+            # all_logits 中，rank 0 会得到所有卡的 logits，其他卡得到 None
             dist.gather(logits, all_logits, 0)
+            # [B, local_vocab] * tp_size -> [B, vocab]
             logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
         return logits  # 返回最终 logits

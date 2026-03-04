@@ -16,6 +16,7 @@ class Config:
     kvcache_block_size: int = 256  # KV缓存块大小
     num_kvcache_blocks: int = -1  # KV缓存块数量
 
+    # __post_init__ 是 dataclass 专用的后初始化hook方法，用于在 自动生成的 __init__ 执行完成之后 立刻运行自定义逻辑。它的定位是：补充校验、派生字段、依赖外部资源的初始化。
     def __post_init__(self):
         assert os.path.isdir(self.model)  # 检查模型目录是否存在
         assert self.kvcache_block_size % 256 == 0  # KV缓存块大小必须为256的倍数

@@ -63,7 +63,8 @@ class Scheduler:
         if scheduled_seqs:
             # 如果有调度的序列，返回并标记为prefill阶段
             return scheduled_seqs, True
-
+        
+        # 当没有新的 waiting 序列可调度时进入 decode
         # 2. decode阶段：对已在running队列中的序列做增量生成
         while self.running and num_seqs < self.max_num_seqs:
             seq = self.running.popleft()  # 取出一个运行中的序列
@@ -80,7 +81,7 @@ class Scheduler:
                 scheduled_seqs.append(seq)
         assert scheduled_seqs  # 保证本轮至少有一个序列被调度
 
-        # 将本轮调度的序列重新放回运行队列（保持顺序）
+        # 将本轮调度的序列重新放回运行队列（保持顺序） extendleft会翻转scheduled_seqs，所以要先reverse
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False  # 返回本轮调度的序列和decode阶段标志
 

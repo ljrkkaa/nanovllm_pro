@@ -10,7 +10,30 @@ from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
-
+"""
+作为序列与模型执行之间的桥梁。负责数据准备、CUDA Graph 优化以及采样。
+"""
+# event 是 multiprocessing.Event，用于进程间同步，本质是一个共享的布尔信号。
+    # 内部只有两种状态：False（未触发）和 True（已触发）。
+    #
+    # event.set()
+    #   将内部标志设为 True，并唤醒所有正在 wait() 的进程。
+    #   如果此时没有进程在等待，状态仍然保持 True。
+    #
+    # event.wait()
+    #   如果标志为 False，则阻塞当前进程；
+    #   如果标志为 True，则立即返回，不会自动清除状态。
+    #
+    # event.clear()
+    #   将标志重置为 False，不会唤醒或阻塞任何进程。
+    #
+    # 典型流程：
+    #   主进程写入共享内存 → event.set()
+    #   子进程 event.wait() → 读取数据 → event.clear()
+    #
+    # 注意：
+    #   Event 是“电平触发”机制，状态会持续保持 True，直到显式调用 clear()。
+    #   如果不调用 clear()，后续 wait() 会直接返回，可能导致读取旧数据。
 
 class ModelRunner:
 
@@ -18,7 +41,7 @@ class ModelRunner:
         self.config = config  # 保存配置对象
         hf_config = config.hf_config  # HuggingFace模型配置
         self.block_size = config.kvcache_block_size  # KV缓存块大小
-        self.enforce_eager = config.enforce_eager  # 是否强制eager模式
+        self.enforce_eager = config.enforce_eager  # 是否强制eager模式 是否强制不用 CUDA Graph，保证兼容性
         self.world_size = config.tensor_parallel_size  # 并行进程总数
         self.rank = rank  # 当前进程rank
         self.event = event  # 进程间同步事件
@@ -36,14 +59,17 @@ class ModelRunner:
         self.allocate_kv_cache()  # 分配KV缓存，计算可用的KV缓存块数量，并且绑定到每个层的k和v
         if not self.enforce_eager:
             self.capture_cudagraph()  # 捕获CUDA图以加速推理，原理是预先加载了计算图，但是要预存计算图会占用部分的显存
+
+        # 避免影响父进程或其他模块 养成“用完 GPU 就恢复”的好习惯
         torch.set_default_device("cpu")  # 恢复默认设备为cpu
         torch.set_default_dtype(default_dtype)  # 恢复默认数据类型
 
         # 多进程共享内存和同步
         if self.world_size > 1:
             if rank == 0:
-                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)  # 主进程创建共享内存
-                dist.barrier()  # 同步
+                # 创建一块系统级共享内存 所有进程都可以 attach 到这块内存 通过 name 进行查找
+                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)  # 主进程创建共享内存 用于下发任务给子进程
+                dist.barrier()  # 同步 所有进程都执行了 barrier 才会同时继续向下执行
             else:
                 dist.barrier()  # 等待主进程
                 self.shm = SharedMemory(name="nanovllm")  # 其他进程连接共享内存
@@ -73,6 +99,7 @@ class ModelRunner:
         # 从共享内存读取任务（子进程用）
         assert self.world_size > 1 and self.rank
         self.event.wait()  # 等待事件触发
+        # self.shm.buf 一块共享的裸字节缓冲区 前4字节存数据长度 后面存pickle序列化后的任务对象 通过event做同步 看下面的wirte_shm方法
         n = int.from_bytes(self.shm.buf[0:4], "little")  # 读取数据长度
         method_name, *args = pickle.loads(self.shm.buf[4:n+4])  # 反序列化任务
         self.event.clear()  # 清除事件
@@ -85,15 +112,15 @@ class ModelRunner:
         n = len(data)
         self.shm.buf[0:4] = n.to_bytes(4, "little")  # 写入长度
         self.shm.buf[4:n+4] = data  # 写入数据
-        for event in self.event:
+        for event in self.event: # 一个event列表
             event.set()  # 通知所有子进程
 
     def call(self, method_name, *args):
-        # 调用指定方法
+        # 调用指定方法 rank0 既负责广播任务，也执行任务。
         if self.world_size > 1 and self.rank == 0:
             self.write_shm(method_name, *args)  # 主进程写任务到共享内存
         method = getattr(self, method_name, None)  # 获取方法
-        return method(*args)  # 执行方法
+        return method(*args)  # 所有进程都会执行
 
     def warmup_model(self):
         # 预热模型，减少首次推理延迟
@@ -114,9 +141,11 @@ class ModelRunner:
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]  # 历史分配过的显存峰值
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]  # 当前分配的显存
         num_kv_heads = hf_config.num_key_value_heads // self.world_size  # 每个进程分到的KV头数，用于TP并行
-        # 计算每个KV缓存块的字节数（2表示k和v，层数*块数*块大小*头数*每头维度*数据类型字节数）
+        # 计算单个KV缓存块的字节数（2表示k和v，层数*块大小*头数*每头维度*数据类型字节数）
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * hf_config.head_dim * hf_config.torch_dtype.itemsize
         # 计算可用的KV缓存块数量（考虑显存利用率、已用、峰值、当前分配等）
+        # used	当前 GPU 已使用显存	当前所有占用（包括其他进程、PyTorch allocator 保留）
+        # current	当前分配给本程序的显存	仅本进程已分配显存，包括模型、KV cache、临时张量
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0  # 至少要有一个块
         # 分配KV缓存张量，形状为[2, 层数, 块数, 块大小, 头数, 头维度]
@@ -136,6 +165,7 @@ class ModelRunner:
         # 构造block_table张量，补齐长度
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+        # 转换为 CUDA 张量，使用 pinned memory 加速 CPU-GPU 传输
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
@@ -196,8 +226,8 @@ class ModelRunner:
         slot_mapping = []
         context_lens = []
         for seq in seqs:
-            input_ids.append(seq.last_token)
-            positions.append(len(seq))
+            input_ids.append(seq.last_token) 
+            positions.append(len(seq))  # 当前 token 在序列中的位置
             context_lens.append(len(seq))
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -227,7 +257,7 @@ class ModelRunner:
             # 否则，使用 CUDA Graphs 加速 decode 阶段
             bs = input_ids.size(0)  # 当前 batch size
             context = get_context()  # 获取当前推理上下文
-            # 选择合适 batch size 的 CUDA Graph
+            # 选择合适 batch size 的 CUDA Graph 找到能容纳的最小图
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
             graph_vars = self.graph_vars  # 获取 CUDA Graph 相关变量
             # 清零所有输入变量（除了 outputs）
@@ -250,12 +280,21 @@ class ModelRunner:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
+        # 在张量并行中，所有 rank 计算得到相同的 logits（或通过 reduce/gather 汇总到 rank 0）
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        """
+        CUDA 图是 PyTorch 里的一种优化机制，用于把 GPU 上的计算图捕获成“静态执行图”。
+
+        优点：
+        减少 CPU → GPU 的调度开销，尤其是重复的推理循环
+        kernel launch 更快，对于小 batch 或自回归生成非常明显
+        可以复用同一个图多次推理
+        """
         # 捕获不同batch size的CUDA图，加速decode，
         config = self.config
         hf_config = config.hf_config
@@ -263,6 +302,7 @@ class ModelRunner:
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size  # 每个序列最多需要多少个block
         input_ids = torch.zeros(max_bs, dtype=torch.int64)  # 预分配input_ids张量
         positions = torch.zeros(max_bs, dtype=torch.int64)  # 预分配positions张量
+        # 在 Decode 阶段（自回归生成），每次推理每个序列只生成 1 个新 token 所以 slot_mapping 长度 = batch size
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)  # 预分配slot_mapping张量
         context_lens = torch.zeros(max_bs, dtype=torch.int32)  # 预分配context_lens张量
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)  # 预分配block_tables张量
@@ -279,6 +319,21 @@ class ModelRunner:
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup，确保相关kernel已编译
             with torch.cuda.graph(graph, self.graph_pool):  # 捕获CUDA图
                 outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture推理过程
+            """
+            graph pool 就是这个静态图在 GPU 上运行时所需要的 临时内存池。
+
+            作用：存放图执行时的中间数据（intermediate tensors），比如：
+            KV cache block 的中间计算 attention 中间结果 模型前向计算的中间激活
+            
+            为什么不同 batch size 的图可以复用 pool？
+
+            不同 batch size 的图，前向计算流程类似，只是张量大小不同。
+            如果事先给 pool 分配足够大内存，不同 batch size 的图在执行时可以使用同一个 pool：
+            这样 GPU 不需要每次重新申请/释放内存
+            避免显存碎片化
+            提升自回归生成速度
+            注意：前提是 pool 大小要覆盖最大的 batch size 和序列长度，否则需要新的 pool。
+            """
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()  # 记录第一个图的池
             self.graphs[bs] = graph  # 保存该batch size的CUDA图

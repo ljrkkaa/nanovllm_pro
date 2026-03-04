@@ -39,7 +39,7 @@ class RotaryEmbedding(nn.Module):
     @torch.compile
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor,  # 当前参与计算的每个 token 的“绝对位置索引”张量。 多序列拼接 KV cache block 结构 中，positions 可能不是连续的。
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -54,7 +54,7 @@ class RotaryEmbedding(nn.Module):
         key = apply_rotary_emb(key, cos, sin).view(key_shape)
         return query, key
 
-
+# 保存的是：函数“参数 → 返回值”的映射关系。
 @lru_cache(1)
 def get_rope(
     head_size: int,

@@ -12,19 +12,6 @@ from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
 
 
-import atexit
-from dataclasses import fields
-from time import perf_counter
-from tqdm.auto import tqdm
-from transformers import AutoTokenizer
-import torch.multiprocessing as mp
-
-from nanovllm.config import Config
-from nanovllm.sampling_params import SamplingParams
-from nanovllm.engine.sequence import Sequence
-from nanovllm.engine.scheduler import Scheduler
-from nanovllm.engine.model_runner import ModelRunner
-
 
 class LLMEngine:
     """
@@ -47,11 +34,25 @@ class LLMEngine:
         # tp的多进程管理
         for i in range(1, config.tensor_parallel_size):
             event = ctx.Event()  # 创建一个进程间同步事件，用于主进程和worker进程之间的通信与同步
+
+            # 子进程启动时会执行 __init__ 里的逻辑
+            # 注意：直接用类作为 target，必须保证类的构造函数包含你希望在子进程执行的逻辑。
             process = ctx.Process(target=ModelRunner, args=(config, i, event))  # 创建一个新的worker进程，目标函数是ModelRunner，参数包括配置、进程编号i、同步事件
+
+            # 父进程:
+            # ├─ 创建 ctx.Process(target=ModelRunner, args=(...))
+            # ├─ start() → spawn 子进程
+            # └─ 循环发任务 (write_shm, event.set)
+
+            # 子进程 (rank != 0):
+            # ├─ spawn → 执行 ModelRunner.__init__()
+            # ├─ 初始化 GPU / 模型 / KV cache / CUDA 图
+            # └─ loop() → event.wait() → 执行 call() → 继续等待或 exit
+
             process.start()  # 启动该worker进程，让其在后台运行
             self.ps.append(process)  # 将进程对象保存到进程列表，便于后续管理和回收
             self.events.append(event)  # 将事件对象保存到事件列表，便于主进程与各worker通信
-        # 主进程的ModelRunner实例
+        # 主进程的ModelRunner实例  rank=0 由主进程执行 forward
         self.model_runner = ModelRunner(config, 0, self.events)
         # 加载分词器
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
@@ -59,7 +60,8 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         # 初始化调度器
         self.scheduler = Scheduler(config)
-        # 注册退出时的清理函数
+        # 注册退出时的清理函数 防止出现僵尸进程或状态损坏
+        # 在 Python 解释器正常退出时自动调用 self.exit() 做清理工作
         atexit.register(self.exit)
 
     def exit(self):
@@ -79,6 +81,7 @@ class LLMEngine:
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
+        # 这里加到waiting队列，等待调度器调度到running队列后才会被模型runner处理
         self.scheduler.add(seq)
 
     def step(self):
@@ -117,8 +120,10 @@ class LLMEngine:
             sampling_params = [sampling_params] * len(prompts)
         # 添加所有请求到调度器
         for prompt, sp in zip(prompts, sampling_params):
+            # 给每个sequence分配一个唯一的序列ID，初始状态为等待，记录输入的token id列表和采样参数等信息
             self.add_request(prompt, sp)
         outputs = {}
+        # throughput吞吐率统计，单位为token/s，prefill阶段统计所有token数，decode阶段统计生成的token数（取负号区分）
         prefill_throughput = decode_throughput = 0.
         # 主推理循环，直到所有序列完成
         while not self.is_finished(): # 是否结束由调度器判断

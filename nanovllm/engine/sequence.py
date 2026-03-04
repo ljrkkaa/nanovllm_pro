@@ -33,7 +33,7 @@ class Sequence:
 
     def __getitem__(self, key):
         return self.token_ids[key]  # 支持下标访问 token
-
+    # @property 是 Python 中的一个装饰器，用来把一个方法伪装成“属性”。当你在类中定义一个方法，并使用 @property 装饰器时，你就可以像访问属性一样访问这个方法，而不需要加括号。这使得代码更简洁、更易读。
     @property
     def is_finished(self):
         return self.status == SequenceStatus.FINISHED  # 判断序列是否已完成
@@ -74,7 +74,20 @@ class Sequence:
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
+    # 下面的 __getstate__ 和 __setstate__ 方法是为了支持对象的序列化和反序列化。当你需要将 Sequence 对象保存到磁盘或者通过网络传输时，这些方法会被调用来定义如何将对象转换为可存储的格式，以及如何从存储的格式恢复对象状态。
+    """
+    multiprocessing 进程间通信 Ray / 分布式框架传对象 checkpoint 保存
+    Python 会：
+    调用 obj.__getstate__() 获取可序列化状态
 
+    保存返回值
+
+    反序列化时创建空对象
+
+    调用 __setstate__(state) 恢复状态
+
+    如果你不写这两个方法，Python 会默认保存整个 __dict__。
+    """
     def __getstate__(self):
         # 用于序列化，返回关键信息
         return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table,

@@ -28,6 +28,8 @@ class BlockManager:
     """
     BlockManager 负责管理 KV 缓存中的 block 单元，实现 block 的分配、回收、哈希查找和缓存复用。
     支持高效的 KV cache 复用和 LLM 推理中的缓存管理。
+    特性	    allocate	            may_append
+    触发时机	序列初始化或批量分配	生成 token 过程中的动态追加
     """
 
     def __init__(self, num_blocks: int, block_size: int):
@@ -35,12 +37,13 @@ class BlockManager:
         self.block_size = block_size  # 每个 block 的 token 数
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]  # 所有 block 对象
         self.hash_to_block_id: dict[int, int] = dict()  # 哈希到 block_id 的映射，用于缓存查找
-        self.free_block_ids: deque[int] = deque(range(num_blocks))  # 空闲 block 的 id 队列
+        self.free_block_ids: deque[int] = deque(range(num_blocks))  # 空闲 block 的 id 队列 类似内存池
         self.used_block_ids: set[int] = set()  # 已分配 block 的 id 集合
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
         # 计算一组 token_ids 的哈希值（可选带前缀），用于缓存查找和复用
+        # H(B2) = hash(B1_hash + B2_tokens)
         h = xxhash.xxh64()
         if prefix != -1:
             h.update(prefix.to_bytes(8, "little"))
@@ -73,8 +76,11 @@ class BlockManager:
         cache_miss = False
         for i in range(seq.num_blocks):
             token_ids = seq.block(i)
+            # 只有当 block 被填满（256 个 token 全部就位）时才计算 hash
+            # h 是前一个 block 的 hash，形成链式哈希
             h = self.compute_hash(token_ids, h) if len(token_ids) == self.block_size else -1
             block_id = self.hash_to_block_id.get(h, -1)
+            # 第二个是避免哈希碰撞！不同的 tokens 可能会产生相同的哈希值
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 cache_miss = True  # 没有命中缓存，需要新分配
             if cache_miss:
@@ -87,7 +93,9 @@ class BlockManager:
                     block.ref_count += 1  # 复用已分配的 block
                 else:
                     block = self._allocate_block(block_id)
-            if h != -1:
+            # block 存内容，hash_to_block_id 做索引，seq.block_table 告诉序列用哪几个 block
+            # 只有当 hash 有效（block 被填满并计算了 hash）时才更新 block 内容和哈希表
+            if h != -1: 
                 block.update(h, token_ids)
                 self.hash_to_block_id[h] = block_id
             seq.block_table.append(block_id)

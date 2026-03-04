@@ -26,6 +26,7 @@ class RMSNorm(nn.Module):
         x = x.to(orig_dtype).mul_(self.weight)
         return x
 
+    # Add 与 Norm 融合
     @torch.compile
     def add_rms_forward(
         self,
